@@ -1,0 +1,610 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Single-shot RAG with Multi-Query Rewriting + RRF Fusion (logs to .txt)
+======================================================================
+- Embeds query (and optional N rewrites) with FastEmbed (ONNX, no torch)
+- Searches Qdrant for each query variant; fuses results with RRF
+- Packs citable context and calls local Ollama (e.g., llama3.2)
+- Prints the answer and references AND appends them to a user-named .txt file
+
+DOI repair:
+- If a chunk has no 'doi', derive it from 'chunk_id' (<LEFT_OF_::>) and
+  convert underscores '_' to slashes '/'.
+
+Usage
+-----
+# Start services elsewhere:
+#   colima start
+#   docker run -p 6333:6333 -v "$PWD/qdrant_storage:/qdrant/storage" qdrant/qdrant
+#   ollama serve
+#   ollama pull llama3.2
+
+# Interactive (asks for output filename, then questions)
+python rag_qa.py --multi 4 --rewrite-model llama3.2
+
+# One-shot:
+python rag_qa.py --question "What is PFAS?" --out pfas.txt --multi 4
+"""
+
+from __future__ import annotations
+import argparse, math, textwrap, re
+from typing import Any, Dict, List, Optional, Tuple
+from datetime import datetime
+from collections import defaultdict
+
+from qdrant_client import QdrantClient, models
+from fastembed import TextEmbedding
+import ollama  # pip install ollama
+
+DENSE_NAME = "dense"
+DEFAULT_COLLECTION = "papers_dense"
+DEFAULT_HOST = "http://localhost:6333"
+DEFAULT_OLLAMA_MODEL = "llama3.2"
+
+# ---------- tiny logger ----------
+def now() -> str:
+    return datetime.now().strftime("%H:%M:%S")
+
+def log(msg: str) -> None:
+    print(f"[{now()}] {msg}", flush=True)
+
+# ---------- DOI helpers ----------
+def normalize_doi(doi: Optional[str], chunk_id: Optional[str]) -> Optional[str]:
+    """
+    If DOI is present → return as-is.
+    Else extract from chunk_id (format: '<LEFT>::chunk00001') and
+    convert underscores '_' into slashes '/'.
+    """
+    if doi and str(doi).strip():
+        return doi
+    if not chunk_id:
+        return None
+    left = chunk_id.split("::", 1)[0]
+    return left.replace("_", "/") if left else None
+
+# ---------- FastEmbed helpers ----------
+def normalize_supported_models() -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    for m in TextEmbedding.list_supported_models():
+        if isinstance(m, str):
+            out.append({"model": m})
+        elif isinstance(m, dict) and "model" in m:
+            out.append(m)
+    return out
+
+def pick_supported_model(requested: Optional[str]) -> str:
+    supported = normalize_supported_models()
+    if not supported:
+        raise RuntimeError("FastEmbed reports no supported models. Is fastembed installed correctly?")
+    ids = [m["model"] for m in supported]
+
+    def find(mid: str) -> Optional[str]:
+        for s in ids:
+            if s.lower() == mid.lower():
+                return s
+        return None
+
+    if requested:
+        chosen = find(requested)
+        if chosen:
+            return chosen
+        log(f"[WARN] Requested embedding model '{requested}' not supported; picking a fallback.")
+
+    for pref in ("intfloat/e5-base-v2", "BAAI/bge-base-en"):
+        c = find(pref)
+        if c:
+            return c
+    return ids[0]
+
+def embed_query(embedding: TextEmbedding, query: str, batch_size: int = 64) -> List[float]:
+    vec = next(embedding.embed([query], batch_size=batch_size))
+    return vec.tolist() if hasattr(vec, "tolist") else list(vec)
+
+# ---------- Qdrant filter ----------
+def build_filter(dois: List[str] | None, types_: List[str] | None) -> Optional[models.Filter]:
+    must: List[models.Condition] = []
+    should: List[models.Condition] = []
+
+    if dois:
+        if len(dois) == 1:
+            must.append(models.FieldCondition(key="doi", match=models.MatchValue(value=dois[0])))
+        else:
+            for d in dois:
+                should.append(models.FieldCondition(key="doi", match=models.MatchValue(value=d)))
+
+    if types_:
+        if len(types_) == 1:
+            must.append(models.FieldCondition(key="type", match=models.MatchValue(value=types_[0])))
+        else:
+            for t in types_:
+                should.append(models.FieldCondition(key="type", match=models.MatchValue(value=t)))
+
+    if not must and not should:
+        return None
+    return models.Filter(must=must, should=should)
+
+# ---------- Retrieval (single query) ----------
+def retrieve_single(client: QdrantClient, collection: str, embedding: TextEmbedding, query: str,
+                    limit: int, min_score: Optional[float],
+                    dois: List[str] | None, types_: List[str] | None) -> List[Dict[str, Any]]:
+    qvec = embed_query(embedding, query)
+    qfilter = build_filter(dois, types_)
+    hits = client.search(
+        collection_name=collection,
+        query_vector=models.NamedVector(name=DENSE_NAME, vector=qvec),
+        limit=limit,
+        score_threshold=min_score,
+        with_payload=True,
+        query_filter=qfilter
+    )
+    out: List[Dict[str, Any]] = []
+    for h in hits:
+        pl = h.payload or {}
+        doi_norm = normalize_doi(pl.get("doi"), pl.get("chunk_id"))
+        out.append({
+            "id": h.id,
+            "score": h.score,
+            "text": pl.get("text") or "",
+            "chunk_id": pl.get("chunk_id"),
+            "doi": doi_norm,
+            "title": pl.get("title"),
+            "type": pl.get("type"),
+            "section_path": pl.get("section_path"),
+            "token_count": pl.get("token_count"),
+        })
+    return out
+
+# ---------- Multi-query rewriting ----------
+REWRITE_SYS = "You rewrite search queries to improve recall in scientific RAG."
+REWRITE_TMPL = """Rewrite the user's question into {n} diverse, concise search queries.
+- Use synonyms, expansions (e.g., PFAS ↔ per- and polyfluoroalkyl substances; PFOA/PFOS),
+  and different angles (exposure, health effects, mitigation, regulation).
+- No numbering or bullet points.
+- One variant per line, under 20 words each.
+
+User question:
+{q}
+"""
+
+def generate_rewrites(base_question: str, n: int, model: str, temperature: float = 0.3) -> List[str]:
+    if n <= 1:
+        return [base_question]
+    messages = [
+        {"role": "system", "content": REWRITE_SYS},
+        {"role": "user", "content": REWRITE_TMPL.format(n=n, q=base_question).strip()},
+    ]
+    try:
+        resp = ollama.chat(model=model, messages=messages, options={"temperature": temperature})
+        txt = resp["message"]["content"]
+    except Exception as e:
+        log(f"[WARN] Rewrite failed ({e}); falling back to single query.")
+        return [base_question]
+
+    lines = [l.strip(" -•\t") for l in txt.splitlines()]
+    rewrites = [l for l in lines if l]
+    # Ensure base question is included; dedupe while preserving order
+    allq = [base_question] + rewrites
+    seen = set()
+    uniq = []
+    for q in allq:
+        k = q.lower()
+        if k not in seen:
+            seen.add(k); uniq.append(q)
+    return uniq[:max(1, n)]  # keep at most n
+
+# ---------- RRF fusion ----------
+def rrf_fuse(hit_lists: List[List[Dict[str, Any]]], rrf_k: int, final_limit: int) -> List[Dict[str, Any]]:
+    """
+    hit_lists: list of lists; each element has dicts with keys: id, score, ...
+    RRF score: sum(1 / (rrf_k + rank))
+    """
+    scores = defaultdict(float)
+    by_id: Dict[str | int, Dict[str, Any]] = {}
+    for hits in hit_lists:
+        for rank, h in enumerate(hits, start=1):
+            pid = h["id"]
+            scores[pid] += 1.0 / (rrf_k + rank)
+            # keep the best (highest original score) payload as representative
+            if pid not in by_id or (h.get("score") or 0) > (by_id[pid].get("score") or 0):
+                by_id[pid] = h
+    ranked_ids = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
+    fused = [by_id[_id] for _id, _ in ranked_ids[:final_limit]]
+    return fused
+
+# ---------- Context packing ----------
+def approx_token_len(chars: int) -> int:
+    return math.ceil(chars / 4)
+
+def truncate_by_tokens(text: str, max_tokens: int) -> str:
+    if max_tokens <= 0:
+        return ""
+    char_budget = max_tokens * 4
+    if len(text) <= char_budget:
+        return text
+    return text[:char_budget]
+
+def build_context(chunks: List[Dict[str, Any]],
+                  ctx_tokens: int = 2200,
+                  per_chunk_cap: int = 400) -> Tuple[str, Dict[int, Dict[str, Any]]]:
+    """
+    Build the context blocks and assign ONE bracketed number per UNIQUE DOI.
+
+    Returns:
+      context_text: the full context string with headers like "[n] DOI: ..."
+      idx_to_info:  { n: {"doi": <doi>, "title": <title or None>, "score": <max score across chunks with this doi>} }
+    """
+    used = 0
+    blocks: List[str] = []
+
+    doi_to_idx: Dict[str, int] = {}
+    idx_to_info: Dict[int, Dict[str, Any]] = {}
+    next_idx = 1
+
+    for ch in chunks:
+        if not ch.get("text"):
+            continue
+
+        snippet = truncate_by_tokens(ch["text"], per_chunk_cap)
+        need = approx_token_len(len(snippet))
+        if used + need > ctx_tokens and blocks:
+            break
+
+        doi_display = ch.get("doi") or "Unknown"
+        # Assign a stable index per DOI
+        if doi_display not in doi_to_idx:
+            doi_to_idx[doi_display] = next_idx
+            idx_to_info[next_idx] = {
+                "doi": doi_display,
+                "title": ch.get("title"),
+                "score": float(ch.get("score") or 0.0),
+            }
+            next_idx += 1
+        else:
+            idx = doi_to_idx[doi_display]
+            # keep max score seen for this DOI
+            prev = idx_to_info.get(idx, {})
+            prev_score = float(prev.get("score") or 0.0)
+            cur_score = float(ch.get("score") or 0.0)
+            if cur_score > prev_score:
+                prev["score"] = cur_score
+            # keep earliest non-empty title
+            if not prev.get("title") and ch.get("title"):
+                prev["title"] = ch.get("title")
+
+        ref_idx = doi_to_idx[doi_display]
+
+        used += need
+        header = f"[{ref_idx}] DOI: {doi_display} | section: {ch.get('section_path') or 'Unknown'} | chunk: {ch.get('chunk_id') or 'Unknown'}"
+        block = header + "\n" + snippet.strip() + "\n---"
+        blocks.append(block)
+
+    context_text = "\n".join(blocks)
+    return context_text, idx_to_info
+
+# ---------- Prompting ----------
+SYSTEM_PROMPT = """
+You are a careful, evidence-grounded research assistant.
+
+STRICT RULES (must follow):
+- Use ONLY the provided Context blocks to answer. Do NOT use outside knowledge.
+- If the answer is not clearly supported by the Context, say: "I don't know based on the provided context."
+- Every factual sentence MUST include a bracketed citation [n] where n maps to a Context block.
+- Use only citation numbers that appear in the Context.
+- If sources disagree, report the disagreement and cite each side.
+- Do NOT fabricate, speculate, or infer unstated relationships.
+
+STYLE:
+- Write 2–4 short paragraphs (roughly 150–250 words total), unless the quesiton requires a more (or less) developed answer.
+- Be precise and concise. No filler, no fluff, no bullet lists unless asked or very convenient.
+- Prefer paraphrase over quotation.
+"""
+
+def make_user_prompt(question: str, context: str) -> str:
+    return f"""# Question
+    {question}
+
+    # Context (citable excerpts)
+    {context}
+
+    # Instructions
+    - Answer ONLY using the Context above.
+    - Include bracketed citations [n] after each factual sentence (n corresponds to the Context block numbers).
+    - If a required detail is missing, say: "I don't know based on the provided context."
+    - Keep the answer to 2–4 short paragraphs (~150–250 words).
+"""
+
+# ---------- LLM call (Ollama) ----------
+def call_ollama(model: str, system_prompt: str, user_prompt: str,
+                temperature: float = 0.2, stream: bool = False) -> str:
+    messages = [
+        {"role": "system", "content": system_prompt.strip()},
+        {"role": "user",   "content": user_prompt.strip()},
+    ]
+    if stream:
+        out = []
+        for part in ollama.chat(model=model, messages=messages, stream=True, options={"temperature": temperature}):
+            chunk = part.get("message", {}).get("content", "")
+            if chunk:
+                print(chunk, end="", flush=True)
+                out.append(chunk)
+        print()
+        return "".join(out)
+    else:
+        resp = ollama.chat(model=model, messages=messages, options={"temperature": temperature})
+        return resp["message"]["content"]
+
+# ---------- Reference formatting ----------
+def safe(s: Optional[str], default: str = "Unknown") -> str:
+    return s if (s and str(s).strip()) else default
+
+def format_reference(ref: Dict[str, Any], idx: int) -> str:
+    """
+    Reference line: [X] "doi"; score=0.9012
+    """
+    doi   = safe(ref.get("doi"), default="Unknown DOI")
+    score = float(ref.get("score") or 0.0)
+    return f'[{idx}] "{doi}"; score={score:.4f}'
+
+# ---------- Citation renumbering (post-LLM) ----------
+def extract_citation_order(answer_text: str) -> List[int]:
+    """
+    Extract cited numbers in the order they FIRST appear in the answer.
+    Supports patterns like [2], [2, 7], [2-4], [2–4].
+    Returns a list of unique old indices in order of appearance.
+    """
+    seen = set()
+    order: List[int] = []
+    for m in re.finditer(r"\[(.*?)\]", answer_text):
+        inside = m.group(1)
+        # expand ranges "2-4" or "2–4" to 2,3,4
+        parts = re.split(r"[;,]", inside)
+        expanded_nums: List[int] = []
+        for part in parts:
+            part = part.strip()
+            if re.fullmatch(r"\d+", part):
+                expanded_nums.append(int(part))
+            else:
+                rng = re.fullmatch(r"(\d+)\s*[-–]\s*(\d+)", part)
+                if rng:
+                    a, b = int(rng.group(1)), int(rng.group(2))
+                    if a <= b:
+                        expanded_nums.extend(list(range(a, b + 1)))
+                    else:
+                        expanded_nums.extend(list(range(b, a + 1)))
+        for n in expanded_nums:
+            if n not in seen:
+                seen.add(n)
+                order.append(n)
+    return order
+
+def remap_citations_in_text(answer_text: str, old_to_new: Dict[int, int]) -> str:
+    """
+    Rewrite bracketed citation numbers in the answer according to old_to_new mapping,
+    preserving separators and ranges.
+    """
+    def repl(m):
+        inside = m.group(1)
+
+        def replace_numbers(segment: str) -> str:
+            # replace every integer token with mapped number (if present)
+            def rnum(mm):
+                old = int(mm.group(0))
+                new = old_to_new.get(old, old)
+                return str(new)
+            return re.sub(r"\d+", rnum, segment)
+
+        # split by commas/semicolons but keep separators
+        tokens = re.split(r"([,;])", inside)
+        new_tokens = []
+        for tok in tokens:
+            if tok in {",", ";"}:
+                new_tokens.append(tok)
+            else:
+                # handle single or range (e.g., 2-4 / 2–4)
+                rng = re.fullmatch(r"\s*(\d+)\s*([-–])\s*(\d+)\s*", tok)
+                if rng:
+                    a, dash, b = int(rng.group(1)), rng.group(2), int(rng.group(3))
+                    a2 = old_to_new.get(a, a)
+                    b2 = old_to_new.get(b, b)
+                    new_tokens.append(f"{a2}{dash}{b2}")
+                else:
+                    new_tokens.append(replace_numbers(tok))
+        return "[" + "".join(new_tokens) + "]"
+
+    return re.sub(r"\[(.*?)\]", repl, answer_text)
+
+# ---------- File helpers ----------
+def normalize_out_path(path: str) -> str:
+    p = (path or "").strip()
+    if not p:
+        p = "rag_answers.txt"
+    if not p.lower().endswith(".txt"):
+        p += ".txt"
+    return p
+
+def ask_output_file(default_name: str | None = None) -> str:
+    if default_name:
+        return normalize_out_path(default_name)
+    print("Enter output file name (no extension needed, will use .txt). Leave blank for 'rag_answers.txt'.")
+    name = input("output file> ").strip()
+    path = normalize_out_path(name or "rag_answers.txt")
+    print(f"[INFO] Answers will be appended to: {path}\n")
+    return path
+
+def append_result(out_path: str, q_idx: int, question: str, answer: str, refs: List[str]) -> None:
+    with open(out_path, "a", encoding="utf-8") as f:
+        f.write(f'Query {q_idx}: "{question}"\n')
+        f.write(f'Answer: "{answer.strip()}"\n')
+        f.write("References:\n")
+        for r in refs:
+            f.write(r + "\n")
+        f.write("\n")
+
+# ---------- CLI ----------
+def build_argparser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="RAG over Qdrant (Ollama) with multi-query rewriting + RRF + .txt logging")
+    ap.add_argument("--host", default=DEFAULT_HOST, help="Qdrant URL (default: http://localhost:6333)")
+    ap.add_argument("--collection", default=DEFAULT_COLLECTION, help="Qdrant collection (default: papers_dense)")
+    ap.add_argument("--embed-model", default=None, help="FastEmbed model ID (optional; auto-pick if omitted)")
+    ap.add_argument("--ollama-model", default=DEFAULT_OLLAMA_MODEL, help="Ollama model for answering (e.g., llama3.2)")
+    ap.add_argument("--k", type=int, default=10, help="Top-k final chunks after fusion")
+    ap.add_argument("--ctx-tokens", type=int, default=2200, help="Approx total tokens for context")
+    ap.add_argument("--per-chunk-cap", type=int, default=2000, help="Max tokens per chunk in context")
+    ap.add_argument("--min-score", type=float, default=None, help="Score threshold (cosine ~ [0,1])")
+    ap.add_argument("--doi", action="append", help="Restrict to DOI(s) (repeatable)")
+    ap.add_argument("--type", dest="type", action="append", help="Restrict to chunk types (repeatable)")
+    ap.add_argument("--temperature", type=float, default=0.1, help="LLM temperature for answering")
+    ap.add_argument("--question", default=None, help="If provided, run once and exit (non-interactive).")
+    ap.add_argument("--stream", action="store_true", help="Stream tokens from Ollama")
+
+    # Multi-query rewriting
+    ap.add_argument("--multi", type=int, default=4, help="Number of query variants (≥1). 1 = no rewriting")
+    ap.add_argument("--rewrite-model", default=DEFAULT_OLLAMA_MODEL, help="Ollama model for rewriting (defaults to --ollama-model)")
+    ap.add_argument("--rewrite-temperature", type=float, default=0.2, help="Temperature for rewriting")
+    ap.add_argument("--rrf-k", type=int, default=60, help="RRF constant K")
+
+    # Output
+    ap.add_argument("--out", default=None, help="Output .txt path (optional). If omitted, will prompt once.")
+    return ap
+
+# ---------- Multi-query retrieve+fuse ----------
+def retrieve_multi_and_fuse(client: QdrantClient, collection: str, embedding: TextEmbedding,
+                            base_question: str, limit_per_query: int, final_k: int,
+                            min_score: Optional[float], dois: List[str] | None, types_: List[str] | None,
+                            multi_n: int, rewrite_model: str, rewrite_temp: float, rrf_k: int) -> Tuple[List[str], List[Dict[str, Any]]]:
+    # Generate rewrites (includes base question as first element)
+    queries = generate_rewrites(base_question, n=max(1, multi_n), model=rewrite_model, temperature=rewrite_temp)
+    log(f"[INFO] Using {len(queries)} query variant(s).")
+    if len(queries) > 1:
+        for i, q in enumerate(queries, 1):
+            log(f"[Q{i}] {q}")
+
+    # Retrieve for each variant
+    per_query_hits: List[List[Dict[str, Any]]] = []
+    for i, q in enumerate(queries, 1):
+        hits = retrieve_single(client, collection, embedding, q, limit=limit_per_query, min_score=min_score, dois=dois, types_=types_)
+        per_query_hits.append(hits)
+        log(f"[HITS] Query {i}: {len(hits)} hits")
+
+    # Fuse and take top final_k
+    fused = rrf_fuse(per_query_hits, rrf_k=rrf_k, final_limit=final_k)
+    log(f"[FUSE] RRF fused → {len(fused)} final hits")
+    return queries, fused
+
+# ---------- One-shot ----------
+def run_once(client: QdrantClient, collection: str, embedding: TextEmbedding,
+             ollama_model: str, question: str, k: int, min_score: Optional[float],
+             dois: List[str] | None, types_: List[str] | None,
+             ctx_tokens: int, per_chunk_cap: int,
+             temperature: float, stream: bool,
+             multi: int, rewrite_model: str, rewrite_temp: float, rrf_k: int) -> Tuple[str, Dict[int, Dict[str, Any]]]:
+    # Use a slightly larger per-variant limit to gather more for fusion
+    per_variant_limit = max(k + 8, k * 2) if multi and multi > 1 else k
+
+    _, hits = retrieve_multi_and_fuse(
+        client, collection, embedding, question,
+        limit_per_query=per_variant_limit,
+        final_k=k,
+        min_score=min_score,
+        dois=dois,
+        types_=types_,
+        multi_n=max(1, multi),
+        rewrite_model=rewrite_model,
+        rewrite_temp=rewrite_temp,
+        rrf_k=rrf_k,
+    )
+    if not hits:
+        return ("No results retrieved; try relaxing filters or lowering --min-score.", {})
+
+    # Build context with per-DOI numbering
+    ctx, idx_to_info = build_context(hits, ctx_tokens=ctx_tokens, per_chunk_cap=per_chunk_cap)
+    user_prompt = make_user_prompt(question, ctx)
+
+    log(f"[STEP] Calling Ollama model: {ollama_model}")
+    answer = call_ollama(ollama_model, SYSTEM_PROMPT, user_prompt,
+                         temperature=temperature, stream=stream)
+    if not stream:
+        print("\n" + answer + "\n")
+
+    return (answer, idx_to_info)
+
+# ---------- Main ----------
+def main():
+    args = build_argparser().parse_args()
+
+    out_path = ask_output_file(args.out)
+
+    log(f"[STEP] Connecting Qdrant at {args.host}")
+    client = QdrantClient(url=args.host)
+
+    emb_model_id = pick_supported_model(args.embed_model)
+    log(f"[STEP] Loading FastEmbed model: {emb_model_id}")
+    embedding = TextEmbedding(model_name=emb_model_id)
+
+    rewrite_model = args.rewrite_model or args.ollama_model
+
+    q_idx = 0
+
+    if args.question:
+        q_idx = 1
+        answer, idx_to_info = run_once(
+            client, args.collection, embedding, args.ollama_model,
+            args.question, args.k, args.min_score, args.doi, args.type,
+            args.ctx_tokens, args.per_chunk_cap,
+            args.temperature, args.stream,
+            args.multi, rewrite_model, args.rewrite_temperature, args.rrf_k
+        )
+        # Build refs ONLY for numbers actually cited in the answer — and renumber by first appearance
+        order = extract_citation_order(answer)
+        old_to_new = {old: i for i, old in enumerate(order, start=1)}
+        renumbered_answer = remap_citations_in_text(answer, old_to_new)
+        refs = [format_reference(idx_to_info[old], new_i)
+                for old, new_i in old_to_new.items() if old in idx_to_info]
+        # Sort references by new index for clean listing
+        refs.sort(key=lambda s: int(re.match(r"\[(\d+)\]", s).group(1)) if re.match(r"\[(\d+)\]", s) else 9999)
+
+        print("—" * 60)
+        print("References:")
+        for r in refs:
+            print(r)
+        append_result(out_path, q_idx, args.question, renumbered_answer, refs)
+        return
+
+    print("Type your question and press Enter. Type 'exit' or 'quit' to leave.\n")
+    while True:
+        try:
+            q = input("question> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\nbye!")
+            break
+        if not q:
+            continue
+        if q.lower() in ("exit", "quit"):
+            print("bye!")
+            break
+
+        q_idx += 1
+        answer, idx_to_info = run_once(
+            client, args.collection, embedding, args.ollama_model,
+            q, args.k, args.min_score, args.doi, args.type,
+            args.ctx_tokens, args.per_chunk_cap,
+            args.temperature, args.stream,
+            args.multi, rewrite_model, args.rewrite_temperature, args.rrf_k
+        )
+        order = extract_citation_order(answer)
+        old_to_new = {old: i for i, old in enumerate(order, start=1)}
+        renumbered_answer = remap_citations_in_text(answer, old_to_new)
+        refs = [format_reference(idx_to_info[old], new_i)
+                for old, new_i in old_to_new.items() if old in idx_to_info]
+        refs.sort(key=lambda s: int(re.match(r"\[(\d+)\]", s).group(1)) if re.match(r"\[(\d+)\]", s) else 9999)
+
+        print("—" * 60)
+        print("References:")
+        for r in refs:
+            print(r)
+        append_result(out_path, q_idx, q, renumbered_answer, refs)
+
+if __name__ == "__main__":
+    main()
+
